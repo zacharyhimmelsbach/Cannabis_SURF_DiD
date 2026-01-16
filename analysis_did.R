@@ -6,6 +6,7 @@ library(dplyr)
 library(readr)
 library(did)
 library(ggplot2)
+library(sf)
 
 # =============================================================================
 # Step 1: Load distance panel data
@@ -18,6 +19,40 @@ distance_panel <- read_csv(
 )
 cat(sprintf("Loaded %d rows, %d unique schools\n",
             nrow(distance_panel), n_distinct(distance_panel$SCHID)))
+
+# Load school coordinates from shapefile
+cat("Loading school coordinates...\n")
+schools_sf <- st_read("data/MA_school_geocodes/SCHOOLS_PT.shp", quiet = TRUE)
+schools_wgs84 <- st_transform(schools_sf, crs = 4326)
+school_coords <- st_coordinates(schools_wgs84)
+school_locations <- schools_wgs84 %>%
+  st_drop_geometry() %>%
+  mutate(
+    school_lon = school_coords[, "X"],
+    school_lat = school_coords[, "Y"]
+  ) %>%
+  select(SCHID, school_lat, school_lon) %>%
+  # Some SCHIDs have multiple buildings - take centroid (mean of coords)
+  group_by(SCHID) %>%
+  summarize(
+    school_lat = mean(school_lat),
+    school_lon = mean(school_lon),
+    .groups = "drop"
+  )
+cat(sprintf("Loaded coordinates for %d unique schools\n", nrow(school_locations)))
+
+# Load retailer data
+cat("Loading retailer data...\n")
+retailers <- read_csv("clean_data/retailers_geocoded.csv", show_col_types = FALSE) %>%
+  filter(
+    !is.na(lat) & !is.na(long),
+    !is.na(COMMENCE_OPERATIONS_DATE),
+    LICENSE_TYPE == "Marijuana Retailer"  # Adult-use only
+
+  ) %>%
+  mutate(open_date = as.Date(COMMENCE_OPERATIONS_DATE)) %>%
+  select(LICENSE_NUMBER, BUSINESS_NAME, lat, long, open_date)
+cat(sprintf("Loaded %d retailers with valid coordinates and dates\n", nrow(retailers)))
 
 # =============================================================================
 # Step 2: Helper functions for ID and year conversion
@@ -50,6 +85,111 @@ school_year_to_period <- function(school_year) {
 #' @return Numeric ID
 schid_to_numeric <- function(schid) {
   as.numeric(schid)
+}
+
+#' Haversine distance function (returns miles)
+#' @param lon1,lat1 Longitude and latitude of first point
+#' @param lon2,lat2 Longitude and latitude of second point(s)
+#' @return Distance in miles
+haversine_miles <- function(lon1, lat1, lon2, lat2) {
+  # Convert to radians
+  lon1 <- lon1 * pi / 180
+  lat1 <- lat1 * pi / 180
+  lon2 <- lon2 * pi / 180
+  lat2 <- lat2 * pi / 180
+
+  # Haversine formula
+  dlon <- lon2 - lon1
+  dlat <- lat2 - lat1
+  a <- sin(dlat/2)^2 + cos(lat1) * cos(lat2) * sin(dlon/2)^2
+  c <- 2 * asin(sqrt(a))
+
+  # Earth radius in miles
+  r <- 3959
+
+  return(r * c)
+}
+
+# School year start dates for determining which retailers were open
+school_year_starts <- data.frame(
+  school_year = c("2018-19", "2019-20", "2020-21", "2021-22",
+                  "2022-23", "2023-24", "2024-25", "2025-26"),
+  start_date = as.Date(c("2018-09-01", "2019-09-01", "2020-09-01", "2021-09-01",
+                         "2022-09-01", "2023-09-01", "2024-09-01", "2025-09-01"))
+)
+
+#' Count retailers within a given radius for each school-year
+#'
+#' @param data Panel data with SCHID and school_year columns
+#' @param radius_miles Radius in miles to count retailers within
+#' @param col_name Name for the new column (default: "n_retailers_within_Xmi")
+#' @return Data with new column containing retailer counts
+add_retailer_count <- function(data, radius_miles, col_name = NULL) {
+
+  if (is.null(col_name)) {
+    col_name <- sprintf("n_retailers_within_%gmi", radius_miles)
+  }
+
+  cat(sprintf("\nCounting retailers within %.1f miles...\n", radius_miles))
+
+  # Get unique school-years to process
+  school_years_to_process <- data %>%
+    select(SCHID, school_year) %>%
+    distinct()
+
+  # Add school coordinates
+  school_years_to_process <- school_years_to_process %>%
+    left_join(school_locations, by = "SCHID")
+
+  # Add school year start dates
+  school_years_to_process <- school_years_to_process %>%
+    left_join(school_year_starts, by = "school_year")
+
+  # Count retailers for each school-year
+  cat(sprintf("Processing %d school-year combinations...\n",
+              nrow(school_years_to_process)))
+
+  counts <- school_years_to_process %>%
+    rowwise() %>%
+    mutate(
+      retailer_count = {
+        if (is.na(school_lat) || is.na(school_lon) || is.na(start_date)) {
+          NA_integer_
+        } else {
+          # Get retailers open by this school year
+          open_retailers <- retailers %>%
+            filter(open_date <= start_date)
+
+          if (nrow(open_retailers) == 0) {
+            0L
+          } else {
+            # Calculate distances to all open retailers
+            distances <- haversine_miles(
+              school_lon, school_lat,
+              open_retailers$long, open_retailers$lat
+            )
+            # Count those within radius
+            sum(distances <= radius_miles)
+          }
+        }
+      }
+    ) %>%
+    ungroup() %>%
+    select(SCHID, school_year, retailer_count)
+
+  # Rename the count column
+  names(counts)[names(counts) == "retailer_count"] <- col_name
+
+  # Join back to original data
+  result <- data %>%
+    left_join(counts, by = c("SCHID", "school_year"))
+
+  cat(sprintf("Done. Column '%s' added.\n", col_name))
+  cat(sprintf("  Range: %d to %d retailers\n",
+              min(result[[col_name]], na.rm = TRUE),
+              max(result[[col_name]], na.rm = TRUE)))
+
+  return(result)
 }
 
 # =============================================================================
@@ -557,6 +697,7 @@ cat("=================================================================\n")
 cat("\n")
 cat("Available functions:\n")
 cat("  - merge_survey_with_distances(survey_data): Merge survey with distances\n")
+cat("  - add_retailer_count(data, radius_miles): Add count of retailers within radius\n")
 cat("  - fit_staggered_did(data, distance_threshold_miles): Fit single DiD model\n")
 cat("  - fit_did_multiple_thresholds(data, 1:25): Fit DiD for multiple thresholds\n")
 cat("  - generate_fake_survey_data(): Generate test data\n")
@@ -564,6 +705,7 @@ cat("\n")
 cat("Example usage with real data:\n")
 cat("  survey_data <- read_csv('your_survey.csv')\n")
 cat("  merged_data <- merge_survey_with_distances(survey_data)\n")
+cat("  merged_data <- add_retailer_count(merged_data, radius_miles = 5)\n")
 cat("  multi_results <- fit_did_multiple_thresholds(merged_data, 1:25)\n")
 cat("  print(multi_results$comparison_plot)\n")
 cat("  write_csv(multi_results$summary, 'did_results_by_distance.csv')\n")
