@@ -1,2 +1,5 @@
 *.png
 *.pdf
+.claude/
+.DS_Store
+.Rproj.user/
